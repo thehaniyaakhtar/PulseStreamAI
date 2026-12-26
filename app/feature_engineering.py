@@ -1,76 +1,47 @@
 import pandas as pd
 
-# Load Aggregated Dataset
-df = pd.read_csv("data/trend_dataset.csv")
+from config import ML_CSV, TREND_CSV
 
-# Avoid division by zero
-df["impressions"] = df["impressions"].replace(0, 1)
-df["posts"] = df["posts"].replace(0, 1)
+# What makes a hashtag "trend", and how much each part counts.
+TREND_WEIGHTS = {
+    "posts": 0.35,
+    "engagement_rate": 0.25,
+    "virality_score": 0.20,
+    "avg_velocity": 0.10,
+    "avg_watch_time": 0.10,
+}
 
-# Feature Engineering
 
-# Total engagement
-df["engagement"] = (
-    df["likes"] +
-    df["comments"] +
-    df["shares"]
-)
+def scale(series):
+    """0 for the lowest value and 1 for the highest."""
+    spread = series.max() - series.min()
+    return (series - series.min()) / spread if spread else series * 0.0
 
-# Engagement per impression
-df["engagement_rate"] = (
-    df["engagement"] /
-    df["impressions"]
-)
 
-# Virality
-df["virality_score"] = (
-    df["shares"] /
-    df["impressions"]
-)
+def add_features(trend):
+    df = trend.copy()
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    posts = df["posts"].replace(0, float("nan"))
+    impressions = df["impressions"].replace(0, float("nan"))
 
-# Average watch time per post
-df["avg_watch_time"] = (
-    df["watch_time"] /
-    df["posts"]
-)
+    df["engagement"] = df["likes"] + df["comments"] + df["shares"]
+    df["engagement_rate"] = df["engagement"] / impressions
+    df["virality_score"] = df["shares"] / impressions
+    df["avg_watch_time"] = df["watch_time"] / posts
+    df["avg_ctr"] = df["ctr"] / posts
+    df["avg_velocity"] = df["engagement_velocity"] / posts
+    df["avg_sentiment"] = df["sentiment"] / posts
+    df = df.fillna(0.0)
 
-# Average CTR
-df["avg_ctr"] = (
-    df["ctr"] /
-    df["posts"]
-)
+    # Scaled first. Otherwise the feature with the biggest raw numbers
+    # (engagement velocity) decides the whole score.
+    df["trend_score"] = sum(
+        weight * scale(df[name]) for name, weight in TREND_WEIGHTS.items()
+    )
+    return df.sort_values(["timestamp", "hashtag"]).reset_index(drop=True)
 
-# Average engagement velocity
-df["avg_velocity"] = (
-    df["engagement_velocity"] /
-    df["posts"]
-)
 
-# Average sentiment
-df["avg_sentiment"] = (
-    df["sentiment"] /
-    df["posts"]
-)
-
-# Sentiment strength
-df["sentiment_strength"] = (
-    df["avg_sentiment"].abs()
-)
-
-# Overall trend score
-df["trend_score"] = (
-      0.30 * df["engagement_rate"]
-    + 0.25 * df["virality_score"]
-    + 0.20 * df["avg_watch_time"]
-    + 0.15 * df["avg_velocity"]
-    + 0.10 * df["sentiment_strength"]
-)
-
-# Save
-df.to_csv(
-    "data/ml_dataset.csv",
-    index=False
-)
-
-print("ML dataset created successfully.")
-print(df.head())
+if __name__ == "__main__":
+    features = add_features(pd.read_csv(TREND_CSV))
+    features.to_csv(ML_CSV, index=False)
+    print(f"Saved {len(features)} rows to {ML_CSV.name}")
