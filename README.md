@@ -3,6 +3,12 @@
 Spots which hashtags are taking off, forecasts where they are heading over the next 15
 minutes, and flags unusual activity. The posts are simulated.
 
+**[Live demo](https://pulsestreamai.streamlit.app/)**
+
+**Built with:** Python, Redis Streams, Prophet, pandas, Streamlit, Plotly, Docker Compose
+
+![Dashboard with a spike alert, and a chart comparing actual posts with the forecast](docs/screenshot.png)
+
 ```text
 producer ──> Redis Streams ──> consumer ──> 60-second windows ──> features ──> Prophet ──> dashboard
 (fake posts)                                (trend_dataset.csv)                (forecast.csv)
