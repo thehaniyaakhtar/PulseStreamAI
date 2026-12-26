@@ -1,257 +1,83 @@
-# PulseStream AI: Real-Time Social Media Trend Intelligence Platform
+# PulseStream AI
 
-## Overview
-A platform that simulates social media activity, processes streaming events using Redis Streams, performs feature engineering, forecasts future trend scores using Prophet, and visualizes insights through an interactive Streamlit dashboard.
-
-The project demonstrates an end-to-end data engineering and machine learning workflow, covering synthetic data generation, stream processing, window-based aggregation, predictive analytics, and business intelligence visualization.
-
----
-
-## Features
-
-* Real-time social media post simulation
-* Redis Streams-based event ingestion
-* Sliding window trend aggregation
-* Automatic dataset generation
-* Feature engineering pipeline
-* Trend score forecasting using Prophet
-* Interactive Streamlit dashboard
-* Exportable datasets for further analysis
-
----
-
-## Tech Stack
-
-### Languages
-
-* Python
-
-### Streaming & Storage
-
-* Redis Streams
-* Docker
-
-### Data Processing
-
-* Pandas
-* NumPy
-
-### Machine Learning
-
-* Prophet
-
-### Dashboard
-
-* Streamlit
-* Plotly
-
-### Fake Data Generation
-
-* Faker
-
----
-
-## Project Structure
+Spots which hashtags are taking off, forecasts where they are heading over the next 15
+minutes, and flags unusual activity. The posts are simulated.
 
 ```text
-trend-engine/
-│
-├── app/
-│   ├── producer.py
-│   ├── consumer.py
-│   ├── window_aggregator.py
-│   ├── feature_engineering.py
-│   ├── forecast.py
-│   └── dashboard.py
-│
-├── data/
-│   ├── trend_dataset.csv
-│   ├── ml_dataset.csv
-│   └── forecast.csv
-│
-├── docker-compose.yml
-├── requirements.txt
-└── README.md
+producer ──> Redis Streams ──> consumer ──> 60-second windows ──> features ──> Prophet ──> dashboard
+(fake posts)                                (trend_dataset.csv)                (forecast.csv)
 ```
 
----
+## See it in two minutes
 
-## Architecture
-
-```text
-Synthetic Social Posts
-          │
-          ▼
-     Producer
-          │
-          ▼
-    Redis Streams
-          │
-          ▼
-      Consumer
-          │
-          ▼
- Window Aggregator
-          │
-          ▼
- trend_dataset.csv
-          │
-          ▼
- Feature Engineering
-          │
-          ▼
-  ml_dataset.csv
-          │
-          ▼
- Prophet Forecasting
-          │
-          ▼
-   forecast.csv
-          │
-          ▼
- Streamlit Dashboard
-```
-
----
-
-## Simulated Post Features
-
-Each generated post contains realistic metadata including:
-
-* User ID
-* User type
-* Country
-* Follower count
-* Verification status
-* Caption
-* Hashtag
-* Media type
-* Likes
-* Comments
-* Shares
-* Impressions
-* Average watch time
-* Click-through rate
-* Sentiment score
-* Engagement velocity
-* Timestamp
-
----
-
-## Feature Engineering
-
-Additional analytical features include:
-
-* Engagement rate
-* Virality score
-* Interaction rate
-* Trend score
-* Rolling averages
-* Window-based aggregations
-
----
-
-## Forecasting
-
-The forecasting pipeline trains a separate Prophet model for every hashtag and predicts future trend scores, enabling comparison between historical and projected popularity.
-
----
-
-## Dashboard
-
-The Streamlit dashboard includes:
-
-* Executive KPI cards
-* Live hashtag leaderboard
-* Trend score analysis
-* Forecast visualizations
-* Engagement metrics
-* Geographic distribution
-* Media type analysis
-* Sentiment overview
-* Interactive filtering
-
----
-
-## Running the Project
-
-### 1. Clone the repository
+You don't need Redis for this. The dashboard runs the same steps in memory.
 
 ```bash
-git clone <your-repository-url>
-cd trend-engine
-```
-
-### 2. Create a virtual environment
-
-```bash
+git clone https://github.com/thehaniyaakhtar/PulseStreamAI.git
+cd PulseStreamAI
 python -m venv venv
-```
-
-Windows
-
-```bash
-venv\Scripts\activate
-```
-
-Linux / macOS
-
-```bash
-source venv/bin/activate
-```
-
-### 3. Install dependencies
-
-```bash
+venv\Scripts\activate          # Windows; on Mac/Linux: source venv/bin/activate
 pip install -r requirements.txt
-```
-
-### 4. Start Redis
-
-Using Docker:
-
-```bash
-docker compose up -d
-```
-
-If Redis is already running:
-
-```bash
-docker ps
-```
-
-### 5. Start the producer
-
-```bash
-python app/producer.py
-```
-
-### 6. Start the consumer
-
-```bash
-python app/consumer.py
-```
-
-### 7. Generate the ML dataset
-
-```bash
-python app/feature_engineering.py
-```
-
-### 8. Train forecasting models
-
-```bash
-python app/forecast.py
-```
-
-### 9. Launch the dashboard
-
-```bash
 streamlit run app/dashboard.py
 ```
 
----
+## Run the full pipeline
 
-## License
+```bash
+docker compose up -d            # start Redis
+python app/producer.py          # terminal 1: creates posts
+python app/consumer.py          # terminal 2: counts them per minute
+```
 
-This project is intended for educational and portfolio purposes.
+After about 45 minutes there is enough history to forecast:
+
+```bash
+python app/feature_engineering.py
+python app/forecast.py
+python app/analytics.py
+```
+
+Then choose **Redis pipeline files** in the dashboard. The repository includes four
+hours of sample data, which `python app/run_offline.py` rebuilds.
+
+Set `REDIS_URL` if Redis isn't on this computer.
+
+## How it works
+
+**Simulated posts.** Each hashtag's popularity rises and falls about once an hour, with
+an occasional six-minute burst. Without that there would be nothing to forecast.
+
+**Windows.** Posts are grouped by when they were made, not when they were read. A
+consumer that starts late can catch up without creating a false spike.
+
+**Reliability.** The consumer uses a Redis consumer group and only acknowledges posts
+once their window is saved. After a restart it re-reads the unfinished window.
+
+**Trend score.** A weighted mix of volume (35%), engagement rate (25%), shares per
+impression (20%), engagement velocity (10%) and watch time (10%). Each is scaled from
+0 to 1 first, so no single measure dominates.
+
+**Forecast.** One Prophet model per hashtag predicts posts per minute.
+
+**Alerts.** The latest 15 minutes are hidden from a second model, which predicts them.
+Two or more of the last five minutes outside its 95% range raise an alert.
+
+## How good are the forecasts?
+
+Across 12 simulated four-hour runs, tested on 15 minutes the model hadn't seen:
+
+| | Average error, posts per minute |
+| --- | --- |
+| Prophet | 3.3 |
+| Assuming no change | 4.9 |
+
+93% of actual values fell inside the 95% range. These are simulated posts with a regular
+hourly rhythm that the model is told to look for, so expect real social data to be much
+harder.
+
+## Test
+
+```bash
+pip install fakeredis
+python -m unittest discover -s tests
+```

@@ -1,464 +1,216 @@
-import streamlit as st
+import random
+from datetime import datetime
+
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
-from pathlib import Path
-from streamlit_autorefresh import st_autorefresh
+import streamlit as st
 
-# =====================================================
-# Page Configuration
-# =====================================================
+from analytics import build_insights
+from config import FORECAST_CSV, HORIZON, INSIGHTS_CSV, ML_CSV, WINDOW_SECONDS
+from feature_engineering import add_features
+from forecast import accuracy, forecast_all
+from simulation import Simulation
 
-st.set_page_config(
-    page_title="Social Trend Forecasting Engine",
-    page_icon="📈",
-    layout="wide"
-)
+REFRESH_SECONDS = 3
+WINDOWS_PER_FORECAST = 5
+BLUE, ORANGE, GRID = "#257de0", "#f47230", "#e7e7e7"
 
-st_autorefresh(interval=5000, key="refresh")
+st.set_page_config(page_title="PulseStream AI", page_icon="📈", layout="wide")
 
-# =====================================================
-# Custom Styling
-# =====================================================
 
-st.markdown("""
-<style>
+# ---------- Data ----------
 
-.block-container{
-    padding-top:2rem;
-    padding-bottom:2rem;
-}
+def refresh_forecast(state):
+    state.features = add_features(state.simulation.frame())
+    state.forecast = forecast_all(state.features)
+    state.insights = build_insights(state.features, state.forecast)
+    state.windows_since_forecast = 0
 
-div[data-testid="metric-container"]{
-    background:#FFFFFF;
-    border-radius:12px;
-    padding:15px;
-    border:1px solid #DDDDDD;
-    box-shadow:0 2px 8px rgba(0,0,0,.08);
-}
 
-h1,h2,h3{
-    color:#1F4E79;
-}
+def start_simulation(state):
+    state.simulation = Simulation(datetime.now(), seed=random.randrange(10**6))
+    state.simulation.advance(180)
+    refresh_forecast(state)
 
-</style>
-""", unsafe_allow_html=True)
 
-# =====================================================
-# Load Data
-# =====================================================
-
-DATA = Path("data")
+def step_simulation(state):
+    state.simulation.advance(1)
+    state.windows_since_forecast += 1
+    if state.windows_since_forecast >= WINDOWS_PER_FORECAST:
+        refresh_forecast(state)
+    else:
+        state.features = add_features(state.simulation.frame())
 
 
 @st.cache_data(ttl=5)
-def load_data():
-
-    trend = pd.read_csv(DATA / "trend_dataset.csv")
-    forecast = pd.read_csv(DATA/ "forecast.csv")
-    insights = pd.read_csv(DATA / "insights.csv")
-
-    trend["timestamp"] = pd.to_datetime(trend["timestamp"])
-    forecast["ds"] = pd.to_datetime(forecast["ds"])
-
-    return trend, forecast, insights
+def load_pipeline_files():
+    return (
+        pd.read_csv(ML_CSV, parse_dates=["timestamp"]),
+        pd.read_csv(FORECAST_CSV, parse_dates=["ds"]),
+        pd.read_csv(INSIGHTS_CSV, keep_default_na=False),
+    )
 
 
-try:
+# ---------- Charts ----------
 
-    trend_df, forecast_df, insights_df = load_data()
+def base_layout(figure, height, y_title):
+    figure.update_layout(
+        height=height, margin=dict(l=0, r=0, t=8, b=0), hovermode="x unified",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        legend=dict(orientation="h", y=1.12, x=0),
+        # Keeps the visitor's zoom when new data arrives.
+        uirevision="keep",
+    )
+    figure.update_xaxes(showgrid=False, linecolor=GRID)
+    figure.update_yaxes(title=y_title, gridcolor=GRID, rangemode="tozero")
+    return figure
 
-except Exception as e:
 
-    st.error("Unable to load project data.")
-    st.exception(e)
-    st.stop()
+def forecast_chart(features, forecast, hashtag):
+    history = features[features["hashtag"] == hashtag].tail(90)
+    rows = forecast[forecast["hashtag"] == hashtag]
+    tested, future = (rows[rows["kind"] == kind] for kind in ("backtest", "future"))
 
-# =====================================================
-# Sidebar
-# =====================================================
+    figure = go.Figure()
+    for part in (tested, future):
+        figure.add_scatter(
+            x=[*part["ds"], *part["ds"][::-1]],
+            y=[*part["yhat_upper"], *part["yhat_lower"][::-1]],
+            fill="toself", fillcolor="rgba(244,114,48,0.14)", line=dict(width=0),
+            name="95% range", showlegend=part is future, hoverinfo="skip",
+        )
+    figure.add_scatter(
+        x=history["timestamp"], y=history["posts"], name="Actual posts", mode="lines",
+        line=dict(color=BLUE, width=2),
+    )
+    figure.add_scatter(
+        x=tested["ds"], y=tested["yhat"], name="Predicted earlier, to check accuracy", mode="lines",
+        line=dict(color=ORANGE, width=2, dash="dot"), hovertemplate="%{y:.1f}",
+    )
+    figure.add_scatter(
+        x=future["ds"], y=future["yhat"], name="Forecast", mode="lines",
+        line=dict(color=ORANGE, width=2), hovertemplate="%{y:.1f}",
+    )
+    return base_layout(figure, 380, "Posts per minute")
 
-st.sidebar.title("⚙ Filters")
 
-hashtags = sorted(trend_df["hashtag"].unique())
+def score_chart(insights):
+    ranked = insights.sort_values("trend_score")
+    figure = go.Figure(go.Bar(
+        x=ranked["trend_score"], y=ranked["hashtag"], orientation="h",
+        marker=dict(color=BLUE, cornerradius=4), text=ranked["trend_score"].map("{:.2f}".format),
+        textposition="outside", cliponaxis=False, hovertemplate="%{y}: %{x:.2f}<extra></extra>",
+    ))
+    figure = base_layout(figure, 270, "")
+    figure.update_layout(hovermode="closest", bargap=0.45, margin=dict(r=40))
+    figure.update_xaxes(visible=False, range=[0, max(ranked["trend_score"].max() * 1.1, 0.1)])
+    return figure
 
-selected_hashtag = st.sidebar.selectbox(
-    "Hashtag",
-    hashtags
+
+# ---------- Page ----------
+
+st.title("PulseStream AI")
+st.write(
+    "Which hashtags are taking off, where they are heading next, and what looks unusual. "
+    "All posts here are simulated."
 )
 
-show_anomalies = st.sidebar.checkbox(
-    "Only show anomalies",
-    False
-)
-
-# =====================================================
-# Filter Data
-# =====================================================
-
-trend_filtered = trend_df[
-    trend_df["hashtag"] == selected_hashtag
-]
-
-forecast_filtered = forecast_df[
-    forecast_df["hashtag"] == selected_hashtag
-]
-
-if show_anomalies:
-
-    insights_filtered = insights_df[
-        insights_df["is_anomaly"] == True
-    ]
-
-else:
-
-    insights_filtered = insights_df.copy()
-
-# =====================================================
-# Header
-# =====================================================
-
-st.title("📈 Social Trend Forecasting Engine")
-
-st.caption(
-    "Real-time monitoring, forecasting and anomaly detection for social media trends."
-)
-
-st.divider()
-
-# =====================================================
-# KPI Cards
-# =====================================================
-
-top = insights_df.sort_values(
-    "trend_rank_score",
-    ascending=False
-).iloc[0]
-
-total_posts = int(trend_df["posts"].sum())
-
-total_impressions = int(trend_df["impressions"].sum())
-
-active_anomalies = int(
-    insights_df["is_anomaly"].sum()
-)
-
-c1, c2, c3, c4 = st.columns(4)
-
-with c1:
-
-    st.metric(
-        "🔥 Top Trend",
-        top["hashtag"]
+with st.sidebar:
+    source = st.radio(
+        "Data source", ["Live simulation", "Redis pipeline files"],
+        help="The pipeline files are written by the producer, consumer and forecasting scripts.",
     )
+    live = source == "Live simulation"
+    running = st.toggle("Keep running", value=True, disabled=not live)
+    if live:
+        st.caption(f"Each update adds one simulated minute, every {REFRESH_SECONDS} seconds.")
+        if st.button("Start over"):
+            st.session_state.pop("simulation", None)
 
-with c2:
+state = st.session_state
+if live and "simulation" not in state:
+    with st.spinner("Simulating three hours of posts…"):
+        start_simulation(state)
 
-    st.metric(
-        "📈 Forecast",
-        round(top["yhat"], 1)
-    )
 
-with c3:
-
-    st.metric(
-        "⭐ Trend Score",
-        round(top["trend_rank_score"], 3)
-    )
-
-with c4:
-
-    st.metric(
-        "🚨 Active Anomalies",
-        active_anomalies
-    )
-
-c5, c6 = st.columns(2)
-
-with c5:
-
-    st.metric(
-        "📝 Total Posts",
-        total_posts
-    )
-
-with c6:
-
-    st.metric(
-        "👀 Total Impressions",
-        total_impressions
-    )
-
-st.divider()
-
-# =====================================================
-# Historical Activity
-# =====================================================
-
-left, right = st.columns(2)
-
-with left:
-
-    st.subheader("Historical Posts")
-
-    history_fig = px.line(
-        trend_filtered,
-        x="timestamp",
-        y="posts",
-        markers=True
-    )
-
-    history_fig.update_layout(
-        xaxis_title="Time",
-        yaxis_title="Posts",
-        height=420
-    )
-
-    st.plotly_chart(
-        history_fig,
-        use_container_width=True
-    )
-
-with right:
-    st.subheader("Engagement Breakdown")
-    latest = trend_filtered.iloc[-1]
-    engagement = pd.DataFrame({
-
-        "Metric":[
-            "Likes",
-            "Comments",
-            "Shares"
-        ],
-
-        "Value":[
-            latest["likes"],
-            latest["comments"],
-            latest["shares"]
-        ]
-
-    })
-
-    engagement_fig = px.bar(
-        engagement,
-        x="Metric",
-        y="Value",
-        text="Value"
-    )
-
-    engagement_fig.update_layout(
-        showlegend=False,
-        height=420
-    )
-    
-    st.plotly_chart(
-        engagement_fig,
-        use_container_width=True
-    )
-st.divider()
-
-# =====================================================
-# Forecast
-# =====================================================
-st.subheader("Forecast")
-forecast_fig = go.Figure()
-forecast_fig.add_trace(
-    go.Scatter(
-        x=forecast_filtered["ds"],
-        y=forecast_filtered["yhat"],
-        mode="lines",
-        name="Forecast"
-    )
-)
-
-forecast_fig.add_trace(
-    go.Scatter(
-        x=forecast_filtered["ds"],
-        y=forecast_filtered["yhat_upper"],
-        line=dict(width=0),
-        showlegend=False
-    )
-)
-
-forecast_fig.add_trace(
-    go.Scatter(
-        x=forecast_filtered["ds"],
-        y=forecast_filtered["yhat_lower"],
-        fill="tonexty",
-        line=dict(width=0),
-        name="Confidence Interval"
-    )
-)
-
-forecast_fig.update_layout(
-    height=500,
-    xaxis_title="Time",
-    yaxis_title="Predicted Posts"
-)
-
-st.plotly_chart(
-    forecast_fig,
-    use_container_width=True
-)
-
-st.divider()
-
-# =====================================================
-# Top Trending Hashtags + Anomaly Alerts
-# =====================================================
-
-left, right = st.columns([2, 1])
-with left:
-    st.subheader("🏆 Top Trending Hashtags")
-
-    leaderboard = insights_df[
-        [
-            "rank",
-            "hashtag",
-            "trend_rank_score",
-            "yhat",
-            "direction"
-        ]
-    ].copy()
-
-    leaderboard.columns = [
-        "Rank",
-        "Hashtag",
-        "Trend Score",
-        "Forecast",
-        "Direction"
-    ]
-
-    st.dataframe(
-        leaderboard,
-        use_container_width=True,
-        hide_index=True
-    )
-
-with right:
-    st.subheader("🚨 Anomaly Alerts")
-    anomalies = insights_df[
-        insights_df["is_anomaly"] == True
-    ]
-    if anomalies.empty:
-        st.success("No anomalies detected.")
-
+@st.fragment(run_every=REFRESH_SECONDS if (live and running) else None)
+def dashboard():
+    if live:
+        if running:
+            step_simulation(state)
+        features, forecast, insights = state.features, state.forecast, state.insights
     else:
-        st.error(f"{len(anomalies)} anomaly(s) detected.")
+        try:
+            features, forecast, insights = load_pipeline_files()
+        except FileNotFoundError:
+            st.info("No pipeline files yet. Run `python app/run_offline.py`, or follow the Redis steps in the README.")
+            return
+
+    latest = features["timestamp"].max()
+    last_hour = features[features["timestamp"] > latest - pd.Timedelta(hours=1)]
+    rising = insights.sort_values("change", ascending=False).iloc[0]
+    quality = accuracy(forecast)
+    alerts = insights[insights["is_anomaly"].astype(str) == "True"]
+
+    columns = st.columns(4)
+    columns[0].metric("Top hashtag now", insights.iloc[0]["hashtag"])
+    columns[1].metric("Expected to grow most", rising["hashtag"], f"{rising['change']:+.0%}")
+    columns[2].metric("Posts in the last hour", f"{int(last_hour['posts'].sum()):,}")
+    columns[3].metric(
+        "Forecast error", f"±{quality['model_error']:.1f} posts",
+        help=f"Average miss per minute over the last {HORIZON} minutes, which the model hadn't "
+             f"seen. Guessing 'no change' would miss by {quality['naive_error']:.1f}.",
+    )
+
+    for alert in alerts.itertuples():
+        text = (f"**{alert.hashtag}** is running at {alert.posts_now:.0f} posts a minute. "
+                f"The model expected about {alert.posts_expected:.0f}.")
+        if alert.anomaly == "Spike":
+            st.warning(f"Spike: {text}", icon="⬆️")
+        else:
+            st.warning(f"Drop: {text}", icon="⬇️")
+
+    left, right = st.columns([2, 1], gap="large")
+    with left:
+        # Alphabetical, so the list doesn't reorder while someone is choosing.
+        hashtag = st.selectbox("Hashtag", sorted(insights["hashtag"]), key="hashtag")
+        st.plotly_chart(forecast_chart(features, forecast, hashtag), key="forecast")
+    with right:
+        st.subheader("Trend score")
+        st.plotly_chart(score_chart(insights), key="scores", config={"displayModeBar": False})
+        st.caption("Combines volume, engagement rate, shares, velocity and watch time, from 0 to 1.")
+
+    st.subheader("All hashtags")
+    st.dataframe(
+        insights[["rank", "hashtag", "trend_score", "posts_now", "posts_forecast", "change", "direction"]],
+        hide_index=True,
+        column_config={
+            "rank": "Rank", "hashtag": "Hashtag", "direction": "Next 15 minutes",
+            "trend_score": st.column_config.NumberColumn("Trend score", format="%.2f"),
+            "posts_now": st.column_config.NumberColumn("Posts/min now", format="%.1f"),
+            "posts_forecast": st.column_config.NumberColumn("Posts/min forecast", format="%.1f"),
+            "change": st.column_config.NumberColumn("Change", format="percent"),
+        },
+    )
+
+    if live and state.simulation.latest_posts:
+        st.subheader("Latest posts")
         st.dataframe(
-            anomalies[
-                [
-                    "hashtag",
-                    "forecast_error",
-                    "trend_rank_score"
-                ]
+            pd.DataFrame(state.simulation.latest_posts)[
+                ["hashtag", "caption", "user_type", "country", "media_type", "likes", "shares"]
             ],
-            use_container_width=True,
-            hide_index=True
+            hide_index=True,
         )
 
-st.divider()
 
-# =====================================================
-# Trend Score Comparison
-# =====================================================
+dashboard()
 
-st.subheader("📊 Trend Scores")
-
-trend_fig = px.bar(
-    insights_df.sort_values(
-        "trend_rank_score",
-        ascending=False
-    ),
-
-    x="hashtag",
-    y="trend_rank_score",
-    text="trend_rank_score",
-    color="trend_rank_score",
-    color_continuous_scale="Blues"
-)
-
-trend_fig.update_layout(
-    height=450,
-    xaxis_title="Hashtag",
-    yaxis_title="Trend Score",
-    coloraxis_showscale=False
-)
-
-st.plotly_chart(
-    trend_fig,
-    use_container_width=True
-)
-st.divider()
-
-# =====================================================
-# Latest Incoming Posts
-# =====================================================
-
-st.subheader("📰 Recent Incoming Posts")
-recent_posts = (
-    trend_df
-    .sort_values("timestamp", ascending=False)
-    .head(10)
-)
-
-for _, row in recent_posts.iterrows():
-    with st.container(border=True):
-        c1, c2 = st.columns([3, 1])
-        with c1:
-            st.markdown(f"### {row['hashtag']}")
-            st.caption(row["timestamp"])
-        with c2:
-            st.metric(
-                "Posts",
-                int(row["posts"])
-            )
-            
-        c3, c4, c5 = st.columns(3)
-        c3.metric("👍 Likes", int(row["likes"]))
-        c4.metric("💬 Comments", int(row["comments"]))
-        c5.metric("🔁 Shares", int(row["shares"]))
-        if "impressions" in row:
-            st.caption(
-                f"👀 Impressions: {int(row['impressions'])}"
-            )
-st.divider()
-
-# =====================================================
-# Dataset Preview
-# =====================================================
-
-with st.expander("📂 View Aggregated Dataset"):
-    st.dataframe(
-        trend_df.sort_values(
-            "timestamp",
-            ascending=False
-        ),
-        use_container_width=True
-    )
-
-st.divider()
-
-# =====================================================
-# Footer
-# =====================================================
-
-st.markdown(
-"""
----
-### About
-
-This dashboard demonstrates an end-to-end social media analytics pipeline built with:
-
-- Redis Streams
-- Python
-- Pandas
-- Prophet Forecasting
-- Feature Engineering
-- Trend Ranking
-- Anomaly Detection
-- Streamlit
-- Plotly
-
-The dashboard refreshes automatically every 5 seconds to visualize newly processed streaming data.
-"""
-)
+with st.expander("How this works"):
+    st.markdown(f"""
+1. A **producer** generates posts. In the full pipeline they go through **Redis Streams**.
+2. A **consumer** counts them per hashtag in {WINDOW_SECONDS}-second windows.
+3. **Feature engineering** turns the counts into engagement measures and a trend score.
+4. One **Prophet** model per hashtag forecasts posts for the next {HORIZON} minutes.
+5. Forecasts are checked against minutes the model hadn't seen. Two or more recent
+   minutes outside the 95% range raise an alert.
+""")

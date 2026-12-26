@@ -1,80 +1,78 @@
+"""Forecasts posts per window for each hashtag, and checks how good that is."""
+import logging
+
 import pandas as pd
-from prophet import Prophet
-from pathlib import Path
 
-# Load ML Dataset
-DATA_DIR = Path("data")
-df = pd.read_csv(DATA_DIR/"ml_dataset.csv")
-# Converting timestamp col from string to datetime format
-df["timestamp"] = pd.to_datetime(df["timestamp"])
+from config import FORECAST_CSV, HORIZON, MIN_WINDOWS, ML_CSV
 
-# store forecasts from every hashtag
+logging.getLogger("cmdstanpy").setLevel(logging.WARNING)
+logging.getLogger("prophet").setLevel(logging.WARNING)
 
-# stores forecast df for each hashtag
-all_forecasts = []
+COLUMNS = ["yhat", "yhat_lower", "yhat_upper"]
 
-# Train one Prophet model per #
-for hashtag in df["hashtag"].unique():
-    print(f"Training model for {hashtag}: ")
-    
-    hashtag_df = (
-        # Select rows belonging to #
-        df[df["hashtag"] == hashtag]
-        [["timestamp", "trend_score"]].rename(
-            columns={
-                "timestamp": "ds",
-                "trend_score": "y" # y: value to forecast
-                # Prophet does not understand cols names timestamp/ likes, 
-            }
+
+def fit_and_predict(history, periods):
+    """history has columns ds and y. Returns the forecast for the next periods."""
+    from prophet import Prophet
+
+    model = Prophet(
+        interval_width=0.95,
+        daily_seasonality=False, weekly_seasonality=False, yearly_seasonality=False,
+        changepoint_prior_scale=0.02,
+    )
+    # The simulated feed rises and falls about once an hour. Learning a cycle
+    # needs to have seen it repeat.
+    if history["ds"].max() - history["ds"].min() >= pd.Timedelta(hours=2):
+        model.add_seasonality(name="hourly", period=1 / 24, fourier_order=2)
+    model.fit(history)
+
+    step = history["ds"].diff().median()
+    future = pd.DataFrame({"ds": [history["ds"].max() + step * (i + 1) for i in range(periods)]})
+    result = model.predict(future)[["ds", *COLUMNS]]
+    result[COLUMNS] = result[COLUMNS].clip(lower=0)  # there can't be negative posts
+    return result
+
+
+def forecast_all(features, horizon=HORIZON):
+    """Two forecasts per hashtag.
+
+    "future" uses all the data. "backtest" hides the latest windows and predicts
+    them, so it can be compared with what really happened.
+    """
+    parts = []
+    for hashtag, group in features.groupby("hashtag"):
+        series = group.sort_values("timestamp")[["timestamp", "posts"]]
+        series = series.set_axis(["ds", "y"], axis=1)
+        if len(series) < MIN_WINDOWS + horizon:
+            continue
+        known, hidden = series.iloc[:-horizon], series.iloc[-horizon:]
+
+        backtest = fit_and_predict(known, horizon).assign(kind="backtest")
+        backtest["actual"] = hidden["y"].to_numpy()
+        backtest["naive"] = known["y"].iloc[-1]  # "nothing will change"
+        future = fit_and_predict(series, horizon).assign(kind="future")
+        parts += [part.assign(hashtag=hashtag) for part in (backtest, future)]
+    if not parts:
+        raise ValueError(
+            f"Each hashtag needs at least {MIN_WINDOWS + horizon} windows of history."
         )
-    )
-    
-    # Prophet limitations: small datasets
-    # skip # with too few observations (> 10 obs)
-    if len(hashtag_df) < 10:
-        print(f"Skipping {hashtag} (not enough data)")
-        continue
-    
-    model = Prophet()
-    model.fit(hashtag_df)
-    
-    # for production window of 60 seconds
-    # generate timestamps for prediction
-    future = model.make_future_dataframe(
-        periods = 30, # forecast 30 future time steps
-        freq = "min"  # 1 min intervals
-    )
-    # thus for production system receiving data every minute, prediction for next 30 mins
-    # predicts value for both historical timestamp + future timestamp
-    forecast = model.predict(future)
-    
-    # add hashtag so we know forecast belongs to it
-    forecast["hashtag"] = hashtag
-    
-    # save only useful columns
-    all_forecasts.append(
-        forecast[
-            [
-                "hashtag",
-                "ds",
-                "yhat",         # predicted trend score
-                "yhat_lower",   # lower confidence intervel
-                "yhat_upper"    # upper confidence interval
-            ]
-        ]
-    )
+    return pd.concat(parts, ignore_index=True)
 
-forecast_df = pd.concat(
-    all_forecasts,
-    ignore_index = True
-)
-# merge all # forecasts to one df
 
-forecast_df.to_csv(
-    DATA_DIR/"forecast.csv",
-    index = False
-)
-# export the final forecast df to a csv file
+def accuracy(forecast):
+    """Average error in posts per window, next to a no-change forecast."""
+    tested = forecast[forecast["kind"] == "backtest"]
+    inside = tested["actual"].between(tested["yhat_lower"], tested["yhat_upper"])
+    return {
+        "model_error": float((tested["actual"] - tested["yhat"]).abs().mean()),
+        "naive_error": float((tested["actual"] - tested["naive"]).abs().mean()),
+        "coverage": float(inside.mean()),
+    }
 
-print("\nForecasting complete")
-print(forecast_df.head())
+
+if __name__ == "__main__":
+    forecast = forecast_all(pd.read_csv(ML_CSV, parse_dates=["timestamp"]))
+    forecast.to_csv(FORECAST_CSV, index=False)
+    result = accuracy(forecast)
+    print(f"Average error: {result['model_error']:.2f} posts per window "
+          f"(no-change forecast: {result['naive_error']:.2f})")

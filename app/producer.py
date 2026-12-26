@@ -1,15 +1,15 @@
-# imports
-import redis
-from faker import Faker
+import math
 import random
-from datetime import datetime
 import time
+from datetime import datetime
+
+from faker import Faker
+
+from config import REDIS_URL, STREAM_NAME
 
 # Create a Faker object to generate realistic fake data
 fake = Faker()
 
-# name of redis stream where posts will be stored
-STREAM_NAME  = "social_posts"
 
 # Hashtag Popularity
 # Assigned numbers act as weights, not %
@@ -48,16 +48,29 @@ USER_TYPES = {
     }
 }
 
-# Connecting to the Redis server
-# Redis Connection
-# Connect to the local Redis server
-# decode_response = True converts Redis bytes into Python strings
+# How each hashtag's popularity moves: a slow wave, plus occasional bursts.
+# Without this every hashtag would be flat noise, with nothing to forecast.
+WAVE_MINUTES = 60
+BURST_EVERY_MINUTES = 90
+BURST_MINUTES = 6
+BURST_SIZE = 3.0
+POSTS_PER_MINUTE = 45
 
-redis_client = redis.Redis(
-    host = "localhost",         # Redis is running on the same machine
-    port = 6379,                # Default Redis port
-    decode_responses= True      # AUtomatically decode bytes into Python string
-)
+
+def current_popularity(now):
+    """Expected posts per minute for each hashtag at a moment in time."""
+    minutes = now.timestamp() / 60
+    total = sum(HASHTAG_POPULARITY.values())
+    rates = {}
+    for index, (hashtag, weight) in enumerate(HASHTAG_POPULARITY.items()):
+        phase = 2 * math.pi * index / len(HASHTAG_POPULARITY)
+        wave = 1 + 0.45 * math.sin(2 * math.pi * minutes / WAVE_MINUTES + phase)
+        # Each hashtag bursts at its own point in the cycle.
+        since_burst = (minutes + index * 37) % BURST_EVERY_MINUTES
+        burst = BURST_SIZE if since_burst < BURST_MINUTES else 1
+        rates[hashtag] = POSTS_PER_MINUTE * weight / total * wave * burst
+    return rates
+
 
 def generate_user():
     # Generate a random user profile
@@ -78,23 +91,18 @@ def generate_user():
         "country": fake.country()
     }
 
-def generate_content():
-    # Generate the content of a social media post
-    
-    # chooe a hashtag based on weighted probability
-    # Poplar hashtags appear more frequently
-    hashtag = random.choices(
-        list(HASHTAG_POPULARITY.keys()),
-        weights= HASHTAG_POPULARITY.values(),
-        k = 1
-    )[0]
-    
+def generate_content(now):
+    # Popular hashtags appear more often, and popularity changes over time
+    rates = current_popularity(now)
+    hashtag = random.choices(list(rates), weights=list(rates.values()), k=1)[0]
+
     return {
         "hashtag": hashtag,
         "caption": fake.sentence(nb_words=10),
         "media_type": random.choice(MEDIA_TYPES)
     }
-    
+
+
 def generate_engagement(user, content):
     # Estimate likes, comments and shares based on popularity, engagement rate etc
     # get engagment range for users category
@@ -166,41 +174,36 @@ def generate_engagement(user, content):
         "engagement_velocity": engagement_velocity
     }
 
-def generate_post():
+def generate_post(now=None):
     # combine user data, content, engagement into single media post
-    # generate each component
+    now = now or datetime.now()
     user = generate_user()
-    content = generate_content()
+    content = generate_content(now)
     engagement = generate_engagement(user, content)
 
     return {
         "post_id": fake.uuid4(),
-        "timestamp": datetime.now().isoformat(),
-        
+        "timestamp": now.isoformat(),
         **user,
         **content,
         **engagement
     }
 
+
 def stream_posts():
-    # continuously generate posts and push them into Redis stream
-    # A new post is generated every second
+    # continuously generate posts and push them into the Redis stream
+    import redis
+
+    client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
     while True:
-        post = generate_post()
-        
-        # Add post to Redis stream
-        # xadd() retrned the ID assigned by Redis
-        post = {k: str(v) for k, v in post.items()}
-        stream_id = redis_client.xadd(
-            STREAM_NAME,
-            post
-        )
-        
-        # Print the stream ID and hashtag for monitoring
+        now = datetime.now()
+        post = {key: str(value) for key, value in generate_post(now).items()}
+        # Keep the stream from growing without limit
+        stream_id = client.xadd(STREAM_NAME, post, maxlen=100_000, approximate=True)
         print(f"Sent: {stream_id} | {post['hashtag']}")
-        
-        # Wait for 1 secons before generating the next post
-        time.sleep(1)
+        # Busier moments produce posts faster, at random intervals
+        time.sleep(random.expovariate(sum(current_popularity(now).values()) / 60))
+
 
 if __name__ == "__main__":
     stream_posts()
