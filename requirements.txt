@@ -1,7 +1,7 @@
-redis
-pandas
-faker
-prophet
-streamlit 
-plotly
-streamlit_autorefresh
+redis>=5
+pandas>=2
+numpy>=1.26
+faker>=25
+prophet>=1.1.5
+streamlit>=1.46
+plotly>=5.22
